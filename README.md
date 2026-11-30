@@ -36,22 +36,23 @@ move it to the `InstalledPackage` folder located at:
 
 ### Default Workflow
 
-By default the plugin automatically starts the `bw serve` API server when Keypirinha loads and prompts you for your master password to unlock the vault. After that, just type in Keypirinha to search your credentials.
+Credentials are scoped to the **Bitwarden: Search** command so they never mix into ordinary launcher results, and server startup + vault unlock happen inline inside that single command:
 
-1. Keypirinha starts → `bw serve` launches automatically
-2. The **"Unlock Bitwarden"** command appears in the catalog → search for it, select it (press Tab by default), type your master password, press Enter
-3. Search in your bitwarden vault by typing at least 3 characters
-4. Select a result and press Enter to copy the password, or use the actions menu (Tab) for username, TOTP, or URL
+1. Select **"Bitwarden: Search"** (press Tab or Enter)
+2. If `bw serve` is not running yet, the plugin starts it automatically
+3. If the vault is locked, it unlocks automatically (when `password_file` / `password_env` is configured) or prompts you right inline for your Master Password — type it and press Enter, and Keypirinha stays open ready to search
+4. Type your search query, then press Enter to copy the password (or Tab / Ctrl+Enter for username, TOTP, or URL)
 
 
 ### Available Commands
 
 | Command | Description |
 |---------|-------------|
-| **Bitwarden Status** | Shows current server and vault state in the description. Press Tab for a live refresh. |
+| **Bitwarden: Search** | Select (Tab or Enter) to auto-start the server, unlock inline if locked, and search credentials |
+| **Bitwarden Status** | Shows current server, vault, and CLI login state in the description. Press Tab for a live refresh. |
 | **Start Bitwarden Server** | Starts the `bw serve` API server (shown only when server is stopped) |
 | **Stop Bitwarden Server** | Stops the `bw serve` API server (shown only when server is running) |
-| **Unlock Bitwarden** | Tab into this item, type your master password and press Enter (shown only when vault is locked) |
+| **Unlock Bitwarden** | Tab into this item, type your master password and press Enter (starts server if needed) |
 | **Lock Bitwarden** | Locks the vault immediately |
 | **Generate Password** | Press Tab to choose a preset, press Enter to generate and copy to clipboard |
 
@@ -75,7 +76,7 @@ Open `bitwarden.ini` via **Keypirinha → Configure Package → bitwarden**.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `credential_retrival` | `dynamic` | `dynamic`: query API as you type (secure, recommended). `static`: load all items into catalog at start (fast but stores secrets in catalog). |
+| `credential_retrival` | `dynamic` | How **Bitwarden: Search** retrieves credentials: `dynamic` queries the API as you type (secure, recommended); `static` caches login items in memory on catalog scan / unlock for local fuzzy matching. |
 | `bitwarden_api` | `http://localhost:8087` | URL of the `bw serve` API. Change only if you use a custom port. |
 | `bw_executable_path` | *(empty)* | Full path to `bw.exe`. Leave empty to use `bw` from PATH. |
 | `auto_start_server` | `true` | Automatically start `bw serve` when Keypirinha loads. |
@@ -141,6 +142,13 @@ The `bw serve` `/generate` endpoint has a bug where `numbers=false` (or omitting
 See: [bitwarden/clients#4387](https://github.com/bitwarden/clients/issues/4387)
 
 ## Change Log
+
+### v2.1.0
+
+* Scoped credential search under **`Bitwarden: Search`** so Bitwarden entries no longer mix into ordinary Keypirinha results
+* Inline server startup and Master Password unlock inside **`Bitwarden: Search`** (no manual `BW_SESSION` or separate unlock step needed)
+* Unified `/status` state detection (`unlocked`, `locked`, `unauthenticated`, `stopped`) and `bw serve` `stderr` error reporting (including `bw login` prompt when unauthenticated)
+* Entry-UUID item targets and redacted unlock logging so passwords and `BW_SESSION` tokens are never exposed in item targets or logs
 
 ### v2.0.0
 
