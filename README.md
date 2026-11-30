@@ -36,11 +36,11 @@ move it to the `InstalledPackage` folder located at:
 
 ### Default Workflow
 
-By default the plugin automatically starts the `bw serve` API server when Keypirinha loads and prompts you for your master password to unlock the vault. After that, just type in Keypirinha to search your credentials.
+By default the plugin automatically starts the `bw serve` API server when Keypirinha loads and prompts you for your master password to unlock the vault. Credentials are scoped to the **Bitwarden: Search** command so they never mix into ordinary launcher results.
 
 1. Keypirinha starts → `bw serve` launches automatically
 2. The **"Unlock Bitwarden"** command appears in the catalog → search for it, select it (press Tab by default), type your master password, press Enter
-3. Search in your bitwarden vault by typing at least 3 characters
+3. Select **"Bitwarden: Search"** (press Tab or Enter) and type a query to search your Bitwarden vault
 4. Select a result and press Enter to copy the password, or use the actions menu (Tab) for username, TOTP, or URL
 
 
@@ -48,6 +48,7 @@ By default the plugin automatically starts the `bw serve` API server when Keypir
 
 | Command | Description |
 |---------|-------------|
+| **Bitwarden: Search** | Select (Tab or Enter) and type a query to search credentials in your Bitwarden vault |
 | **Bitwarden Status** | Shows current server and vault state in the description. Press Tab for a live refresh. |
 | **Start Bitwarden Server** | Starts the `bw serve` API server (shown only when server is stopped) |
 | **Stop Bitwarden Server** | Stops the `bw serve` API server (shown only when server is running) |
@@ -75,7 +76,7 @@ Open `bitwarden.ini` via **Keypirinha → Configure Package → bitwarden**.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `credential_retrival` | `dynamic` | `dynamic`: query API as you type (secure, recommended). `static`: load all items into catalog at start (fast but stores secrets in catalog). |
+| `credential_retrival` | `dynamic` | How **Bitwarden: Search** retrieves credentials: `dynamic` queries the API as you type (secure, recommended); `static` caches login items in memory on catalog scan / unlock for local fuzzy matching. |
 | `bitwarden_api` | `http://localhost:8087` | URL of the `bw serve` API. Change only if you use a custom port. |
 | `bw_executable_path` | *(empty)* | Full path to `bw.exe`. Leave empty to use `bw` from PATH. |
 | `auto_start_server` | `true` | Automatically start `bw serve` when Keypirinha loads. |
