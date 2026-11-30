@@ -36,23 +36,23 @@ move it to the `InstalledPackage` folder located at:
 
 ### Default Workflow
 
-By default the plugin automatically starts the `bw serve` API server when Keypirinha loads and prompts you for your master password to unlock the vault. Credentials are scoped to the **Bitwarden: Search** command so they never mix into ordinary launcher results.
+Credentials are scoped to the **Bitwarden: Search** command so they never mix into ordinary launcher results, and server startup + vault unlock happen inline inside that single command:
 
-1. Keypirinha starts → `bw serve` launches automatically
-2. The **"Unlock Bitwarden"** command appears in the catalog → search for it, select it (press Tab by default), type your master password, press Enter
-3. Select **"Bitwarden: Search"** (press Tab or Enter) and type a query to search your Bitwarden vault
-4. Select a result and press Enter to copy the password, or use the actions menu (Tab) for username, TOTP, or URL
+1. Select **"Bitwarden: Search"** (press Tab or Enter)
+2. If `bw serve` is not running yet, the plugin starts it automatically
+3. If the vault is locked, it unlocks automatically (when `password_file` / `password_env` is configured) or prompts you right inline for your Master Password — type it and press Enter, and Keypirinha stays open ready to search
+4. Type your search query, then press Enter to copy the password (or Tab / Ctrl+Enter for username, TOTP, or URL)
 
 
 ### Available Commands
 
 | Command | Description |
 |---------|-------------|
-| **Bitwarden: Search** | Select (Tab or Enter) and type a query to search credentials in your Bitwarden vault |
-| **Bitwarden Status** | Shows current server and vault state in the description. Press Tab for a live refresh. |
+| **Bitwarden: Search** | Select (Tab or Enter) to auto-start the server, unlock inline if locked, and search credentials |
+| **Bitwarden Status** | Shows current server, vault, and CLI login state in the description. Press Tab for a live refresh. |
 | **Start Bitwarden Server** | Starts the `bw serve` API server (shown only when server is stopped) |
 | **Stop Bitwarden Server** | Stops the `bw serve` API server (shown only when server is running) |
-| **Unlock Bitwarden** | Tab into this item, type your master password and press Enter (shown only when vault is locked) |
+| **Unlock Bitwarden** | Tab into this item, type your master password and press Enter (starts server if needed) |
 | **Lock Bitwarden** | Locks the vault immediately |
 | **Generate Password** | Press Tab to choose a preset, press Enter to generate and copy to clipboard |
 
