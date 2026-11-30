@@ -143,6 +143,13 @@ See: [bitwarden/clients#4387](https://github.com/bitwarden/clients/issues/4387)
 
 ## Change Log
 
+### v2.1.0
+
+* Scoped credential search under **`Bitwarden: Search`** so Bitwarden entries no longer mix into ordinary Keypirinha results
+* Inline server startup and Master Password unlock inside **`Bitwarden: Search`** (no manual `BW_SESSION` or separate unlock step needed)
+* Unified `/status` state detection (`unlocked`, `locked`, `unauthenticated`, `stopped`) and `bw serve` `stderr` error reporting (including `bw login` prompt when unauthenticated)
+* Entry-UUID item targets and redacted unlock logging so passwords and `BW_SESSION` tokens are never exposed in item targets or logs
+
 ### v2.0.0
 
 * Automatic `bw serve` startup on plugin load (`auto_start_server`)
