@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import http.client
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -34,6 +35,8 @@ class bitwarden(kp.Plugin):
     ITEMCAT_GENERATE = kp.ItemCategory.USER_BASE + 8
     ITEMCAT_GENERATE_RESULT = kp.ItemCategory.USER_BASE + 9
     ITEMCAT_SEARCH = kp.ItemCategory.USER_BASE + 10
+    ITEMCAT_UNLOCK_THEN_SEARCH = kp.ItemCategory.USER_BASE + 11
+    ITEMCAT_PROMPT = kp.ItemCategory.USER_BASE + 12
     CREDENTIAL_RETRIVAL = "dynamic"
 
     # Configuration settings
@@ -75,17 +78,19 @@ class bitwarden(kp.Plugin):
     def __init__(self):
         super().__init__()
         self._cached_results = []
+        self._server_lock = threading.Lock()
+        self._known_state = "unknown"
+        self._last_server_error = ""
+        self._attempted_unlock_chain_len = 0
+        self._last_unlock_failed = False
+        self._last_unlock_error = ""
 
     def on_start(self):
         self._read_config()
 
-        # Auto-start server if configured
+        # Auto-start server (and auto-unlock if configured)
         if self.AUTO_START_SERVER:
-            if not self._is_server_running():
-                self._start_server()
-            # Auto-unlock if configured and server is running (but locked)
-            if self.UNLOCK_METHOD != "none" and self.UNLOCK_METHOD != "prompt":
-                self._auto_unlock()
+            self._ensure_server_running(refresh_catalog=False)
 
         # register actions
         actions = [
@@ -235,26 +240,23 @@ class bitwarden(kp.Plugin):
         self._load_generator_presets()
         catalog = []
 
-        # Check server and vault status (used for catalog commands and optional static cache)
-        server_running = self._is_server_running()
-        vault_locked = self._is_vault_locked() if server_running else False
+        # Single status check for both server availability and vault state
+        state = self._get_state()
+        server_running = state != "stopped"
+        vault_locked = state == "locked"
 
-        if self.CREDENTIAL_RETRIVAL == "static" and server_running and not vault_locked:
+        if self.CREDENTIAL_RETRIVAL == "static" and state == "unlocked":
             self._load_cached_results()
         else:
             self._cached_results = []
 
-        if server_running:
-            vault_status = 'locked' if vault_locked else 'unlocked'
-            status_desc = f"Server Running - Vault {vault_status.upper()}"
-        else:
-            status_desc = "Server Not Running"
+        status_desc = self._format_status_desc(state)
 
-        # Add scoped Search command (always visible; credentials are never added to root catalog)
+        # Add scoped Search command (always visible; auto-starts server and prompts to unlock if needed)
         catalog.append(self.create_item(
             category=self.ITEMCAT_SEARCH,
             label="Bitwarden: Search",
-            short_desc="Search credentials in Bitwarden vault",
+            short_desc="Search credentials in Bitwarden vault (auto-starts & unlocks if needed)",
             target="search",
             args_hint=kp.ItemArgsHint.REQUIRED,
             hit_hint=kp.ItemHitHint.NOARGS))
@@ -294,12 +296,12 @@ class bitwarden(kp.Plugin):
                 args_hint=kp.ItemArgsHint.FORBIDDEN,
                 hit_hint=kp.ItemHitHint.NOARGS))
 
-        # Add Unlock command if vault is locked
-        if server_running and vault_locked:
+        # Add Unlock command if server is stopped or vault is locked
+        if (not server_running or vault_locked) and state != "unauthenticated":
             catalog.append(self.create_item(
                 category=self.ITEMCAT_UNLOCK,
                 label="Unlock Bitwarden",
-                short_desc="Enter master password to unlock vault",
+                short_desc="Enter master password to start server (if needed) and unlock vault",
                 target="unlock",
                 args_hint=kp.ItemArgsHint.ACCEPTED,
                 hit_hint=kp.ItemHitHint.NOARGS))
@@ -318,33 +320,35 @@ class bitwarden(kp.Plugin):
 
     def on_suggest(self, user_input, items_chain):
         if not items_chain:
+            self._attempted_unlock_chain_len = 0
+            self._last_unlock_failed = False
             return
 
-        # Handle scoped Bitwarden search command
-        if len(items_chain) == 1 and items_chain[0].category() == self.ITEMCAT_SEARCH:
-            query = user_input.strip()
-            if not query:
-                return
-            self._suggest_search(query)
+        if len(items_chain) == 1:
+            self._attempted_unlock_chain_len = 0
+            self._last_unlock_failed = False
+
+        # Handle scoped Bitwarden search command (including inline server start & vault unlock)
+        if items_chain[0].category() == self.ITEMCAT_SEARCH:
+            self._handle_scoped_search_suggest(user_input, items_chain)
             return
 
-        # Handle unlock command with password input
+        # Handle standalone unlock command with password input
         if len(items_chain) == 1 and items_chain[0].category() == self.ITEMCAT_UNLOCK:
             if user_input:
-                # User has typed a password, show confirmation item
                 suggestions = [self.create_item(
                     category=self.ITEMCAT_UNLOCK,
                     label="Unlock Vault",
-                    short_desc="Press Enter to unlock with provided password",
-                    target=user_input,
+                    short_desc="Press Enter to start server (if needed) and unlock with provided password",
+                    target="unlock_submit",
                     args_hint=kp.ItemArgsHint.FORBIDDEN,
-                    hit_hint=kp.ItemHitHint.IGNORE)]
+                    hit_hint=kp.ItemHitHint.IGNORE,
+                    data_bag=user_input)]
                 self.set_suggestions(suggestions, kp.Match.ANY, kp.Sort.NONE)
             return
 
         # Handle generate command - show preset sub-items
         if items_chain[0].category() == self.ITEMCAT_GENERATE:
-            # Always reload presets here so new INI sections appear immediately
             self._load_generator_presets()
             suggestions = []
             for preset in self._generator_presets:
@@ -377,19 +381,8 @@ class bitwarden(kp.Plugin):
 
         # Handle status item - show current real-time status when Tabbed into
         if items_chain[0].category() == self.ITEMCAT_STATUS:
-            server_running = self._is_server_running()
-            if server_running:
-                vault_status = self._get_vault_status()
-                if vault_status == 'locked':
-                    status_desc = "Vault is LOCKED - Press Enter to refresh"
-                elif vault_status == 'unlocked':
-                    status_desc = "Vault is UNLOCKED - Ready to use"
-                else:
-                    status_desc = "Vault status unknown"
-            else:
-                status_desc = "Server Not Running"
-            # Show a single item with the current status
-            # This replaces the static catalog item with dynamic status
+            state = self._get_state()
+            status_desc = self._format_status_desc(state, interactive=True)
             suggestions = [self.create_item(
                 category=self.ITEMCAT_STATUS,
                 label="Bitwarden Status",
@@ -400,20 +393,126 @@ class bitwarden(kp.Plugin):
             self.set_suggestions(suggestions, kp.Match.ANY, kp.Sort.NONE)
             return
 
+    def _handle_scoped_search_suggest(self, user_input, items_chain):
+        current_item = items_chain[-1]
+
+        # Step 1: If the user just submitted a master password via Unlock Vault item, unlock now
+        if (current_item.category() == self.ITEMCAT_UNLOCK_THEN_SEARCH
+                and self._attempted_unlock_chain_len < len(items_chain)):
+            self._attempted_unlock_chain_len = len(items_chain)
+            state = self._ensure_server_running(refresh_catalog=False)
+            if state in ("stopped", "unauthenticated"):
+                self._suggest_unavailable_error(state)
+                return
+
+            password = current_item.data_bag()
+            if state == "locked" and password:
+                ok, err_msg = self._unlock_vault(password, refresh_catalog=False, sync_async=True)
+                if ok:
+                    state = "unlocked"
+                    self._last_unlock_failed = False
+                    self._last_unlock_error = ""
+                else:
+                    state = "locked"
+                    self._last_unlock_failed = True
+                    self._last_unlock_error = err_msg or "Incorrect master password"
+        else:
+            # Step 2: Determine server & vault state without extra HTTP calls on every keystroke
+            if not user_input:
+                state = self._ensure_server_running(refresh_catalog=False)
+            elif self._known_state == "locked":
+                state = "locked"
+            elif self._known_state == "unlocked":
+                state = "unlocked"
+            else:
+                state = self._ensure_server_running(refresh_catalog=False)
+
+        if state in ("stopped", "unauthenticated"):
+            self._suggest_unavailable_error(state)
+            return
+
+        # Step 3: Vault is locked -> auto-unlock if configured, otherwise ask for Master Password inline
+        if state == "locked":
+            if (not user_input
+                    and not self._last_unlock_failed
+                    and self.UNLOCK_METHOD in ("password_file", "password_env")):
+                if self._auto_unlock(refresh_catalog=False, sync_async=True):
+                    state = "unlocked"
+
+        if state == "locked":
+            self._suggest_inline_unlock(user_input)
+            return
+
+        # Step 4: Vault is unlocked -> wait for search query (or show ready prompt right after unlock)
+        self._last_unlock_failed = False
+        query = user_input.strip()
+        if not query:
+            if current_item.category() == self.ITEMCAT_UNLOCK_THEN_SEARCH:
+                self.set_suggestions([self.create_item(
+                    category=self.ITEMCAT_PROMPT,
+                    label="Vault unlocked — type to search",
+                    short_desc="Start typing to search your Bitwarden credentials",
+                    target="prompt_unlocked_ready",
+                    args_hint=kp.ItemArgsHint.REQUIRED,
+                    hit_hint=kp.ItemHitHint.IGNORE,
+                    loop_on_suggest=True)],
+                    kp.Match.ANY, kp.Sort.NONE)
+            return
+
+        self._suggest_search(query)
+
+    def _suggest_unavailable_error(self, state):
+        err_lower = (self._last_server_error or "").lower()
+        if state == "unauthenticated" or "not logged in" in err_lower or "unauthenticated" in err_lower:
+            self.set_suggestions([self.create_error_item(
+                label="Bitwarden CLI is not logged in",
+                short_desc="Run 'bw login' in a terminal once, then try again")],
+                kp.Match.ANY, kp.Sort.NONE)
+        else:
+            self.set_suggestions([self.create_error_item(
+                label="Failed to start Bitwarden server",
+                short_desc=self._last_server_error or "Check bw_executable_path in bitwarden.ini")],
+                kp.Match.ANY, kp.Sort.NONE)
+
+    def _suggest_inline_unlock(self, user_input):
+        if not user_input:
+            if self._last_unlock_failed:
+                self.set_suggestions([self.create_error_item(
+                    label="Incorrect master password — try again",
+                    short_desc=self._last_unlock_error or "Type your master password and press Enter")],
+                    kp.Match.ANY, kp.Sort.NONE)
+            else:
+                self.set_suggestions([self.create_item(
+                    category=self.ITEMCAT_PROMPT,
+                    label="Vault is locked — enter Master Password",
+                    short_desc="Type your master password and press Enter to unlock and search",
+                    target="prompt_master_password",
+                    args_hint=kp.ItemArgsHint.REQUIRED,
+                    hit_hint=kp.ItemHitHint.IGNORE,
+                    loop_on_suggest=True)],
+                    kp.Match.ANY, kp.Sort.NONE)
+            return
+
+        self.set_suggestions([self.create_item(
+            category=self.ITEMCAT_UNLOCK_THEN_SEARCH,
+            label="Unlock Bitwarden Vault",
+            short_desc="Press Enter to submit Master Password and continue to search",
+            target="unlock_then_search",
+            args_hint=kp.ItemArgsHint.REQUIRED,
+            hit_hint=kp.ItemHitHint.IGNORE,
+            loop_on_suggest=True,
+            data_bag=user_input)],
+            kp.Match.ANY, kp.Sort.NONE)
+
     def _suggest_search(self, query):
         if self.CREDENTIAL_RETRIVAL == "static":
             if not self._cached_results:
-                if not self._is_server_running():
-                    self.set_suggestions([self.create_error_item(
-                        label="Bitwarden server is not running",
-                        short_desc="Run 'Start Bitwarden Server' first")],
-                        kp.Match.ANY, kp.Sort.NONE)
+                state = self._ensure_server_running(refresh_catalog=False)
+                if state in ("stopped", "unauthenticated"):
+                    self._suggest_unavailable_error(state)
                     return
-                if self._is_vault_locked():
-                    self.set_suggestions([self.create_error_item(
-                        label="Bitwarden vault is locked",
-                        short_desc="Run 'Unlock Bitwarden' first")],
-                        kp.Match.ANY, kp.Sort.NONE)
+                if state == "locked":
+                    self._suggest_inline_unlock(query)
                     return
                 self._load_cached_results()
 
@@ -429,46 +528,9 @@ class bitwarden(kp.Plugin):
         if self.should_terminate(0.250):
             return
 
-        sanitized_input = urllib.parse.quote(query)
-        try:
-            opener = kpnet.build_urllib_opener()
-            url = self.API_URL + "/list/object/items?search=" + sanitized_input
-            with opener.open(url, timeout=10) as conn:
-                response = conn.read()
-            if self.should_terminate():
-                return
-            results = self._parse_api_response(response)
-        except urllib.error.HTTPError as exc:
-            if exc.code in (400, 401, 403) and self._is_vault_locked():
-                self.set_suggestions([self.create_error_item(
-                    label="Bitwarden vault is locked",
-                    short_desc="Run 'Unlock Bitwarden' first")],
-                    kp.Match.ANY, kp.Sort.NONE)
-                return
-            self.set_suggestions([self.create_error_item(
-                label=query, short_desc=str(exc))],
-                kp.Match.ANY, kp.Sort.NONE)
+        results = self._query_items_with_recovery(query)
+        if results is None:
             return
-        except Exception as exc:
-            if not self._is_server_running():
-                self.set_suggestions([self.create_error_item(
-                    label="Bitwarden server is not running",
-                    short_desc="Run 'Start Bitwarden Server' first")],
-                    kp.Match.ANY, kp.Sort.NONE)
-                return
-            if self._is_vault_locked():
-                self.set_suggestions([self.create_error_item(
-                    label="Bitwarden vault is locked",
-                    short_desc="Run 'Unlock Bitwarden' first")],
-                    kp.Match.ANY, kp.Sort.NONE)
-                return
-            self.set_suggestions([self.create_error_item(
-                label=query, short_desc=f"Error: {exc}")],
-                kp.Match.ANY, kp.Sort.NONE)
-            return
-
-        if not isinstance(results, list):
-            results = []
 
         # Bitwarden CLI ignores 1-character search terms and returns all items;
         # filter locally when query is shorter than 2 characters.
@@ -485,28 +547,80 @@ class bitwarden(kp.Plugin):
 
         self.set_suggestions(suggestions, kp.Match.ANY, kp.Sort.NONE)
 
+    def _query_items_with_recovery(self, query):
+        """Query /list/object/items?search=...; auto-restart or switch to unlock prompt on failure."""
+        sanitized_input = urllib.parse.quote(query)
+        url = self.API_URL + "/list/object/items?search=" + sanitized_input
+
+        for attempt in range(2):
+            try:
+                opener = kpnet.build_urllib_opener()
+                with opener.open(url, timeout=10) as conn:
+                    response = conn.read()
+                if self.should_terminate():
+                    return None
+                self._known_state = "unlocked"
+                results = self._parse_api_response(response)
+                return results if isinstance(results, list) else []
+            except urllib.error.HTTPError as exc:
+                state = self._get_state()
+                if state == "locked" or exc.code in (400, 401, 403):
+                    if state == "unauthenticated":
+                        self._suggest_unavailable_error(state)
+                        return None
+                    self._known_state = "locked"
+                    self._suggest_inline_unlock(query)
+                    return None
+                self.set_suggestions([self.create_error_item(
+                    label=query, short_desc=str(exc))],
+                    kp.Match.ANY, kp.Sort.NONE)
+                return None
+            except Exception as exc:
+                if attempt == 0:
+                    state = self._ensure_server_running(refresh_catalog=False)
+                    if state == "unlocked":
+                        continue
+                    if state == "locked":
+                        self._suggest_inline_unlock(query)
+                        return None
+                    self._suggest_unavailable_error(state)
+                    return None
+                self.set_suggestions([self.create_error_item(
+                    label=query, short_desc=f"Error: {exc}")],
+                    kp.Match.ANY, kp.Sort.NONE)
+                return None
+        return None
+
     def on_execute(self, item, action):
-        if item.category() == self.ITEMCAT_SEARCH:
+        if item.category() in (self.ITEMCAT_SEARCH, self.ITEMCAT_PROMPT):
+            return
+
+        if item.category() == self.ITEMCAT_UNLOCK_THEN_SEARCH:
+            password = item.data_bag()
+            if password:
+                self._ensure_server_running(refresh_catalog=False)
+                self._unlock_vault(password)
             return
 
         # lock / unlock
         if item.category() == self.ITEMCAT_LOCK:
-            parsed = urllib.parse.urlparse(self.API_URL)
-            conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80)
-            payload = ''
-            headers = {}
-            conn.request("POST", "/lock", payload, headers)
-            res = conn.getresponse()
-            data = res.read()
-            self._cached_results = []
-            self.info("Vault locked successfully")
-            # Refresh catalog to update status display
+            try:
+                parsed = urllib.parse.urlparse(self.API_URL)
+                conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=5)
+                conn.request("POST", "/lock", "", {})
+                res = conn.getresponse()
+                res.read()
+                self._known_state = "locked"
+                self._cached_results = []
+                self.info("Vault locked successfully")
+            except Exception as exc:
+                self.err(f"Failed to lock vault: {exc}")
             self.on_catalog()
             return
 
         # Start Server command
         if item.category() == self.ITEMCAT_START_SERVER:
-            self._start_server()
+            self._start_server(refresh_catalog=True)
             return
 
         # Stop Server command
@@ -514,12 +628,13 @@ class bitwarden(kp.Plugin):
             self._stop_server()
             return
 
-        # Unlock command with password
+        # Standalone Unlock command with password
         if item.category() == self.ITEMCAT_UNLOCK:
-            password = item.target()
+            password = item.data_bag() or (item.target() if item.target() != "unlock" else "")
             if password:
-                self._unlock_vault(password)
-            # Note: _unlock_vault already calls on_catalog() on success
+                state = self._ensure_server_running(refresh_catalog=False)
+                if state not in ("stopped", "unauthenticated"):
+                    self._unlock_vault(password, refresh_catalog=True, sync_async=False)
             return
 
         # Generate password command (from a preset sub-item)
@@ -533,12 +648,10 @@ class bitwarden(kp.Plugin):
 
         # Generate password command (press Enter on parent item -> use default/first preset)
         if item.category() == self.ITEMCAT_GENERATE:
-            # Reload to ensure we have the latest presets
             self._load_generator_presets()
             if not self._generator_presets:
                 self.warn("No generator presets configured")
                 return
-            # Prefer preset named "default", otherwise use the first one
             preset = None
             for p in self._generator_presets:
                 if p["label"] == "default":
@@ -554,14 +667,8 @@ class bitwarden(kp.Plugin):
 
         # Status command - refresh catalog to show current status
         if item.category() == self.ITEMCAT_STATUS:
-            # Show notification with current status
-            server_running = self._is_server_running()
-            if server_running:
-                vault_status = self._get_vault_status()
-                self.info(f"Bitwarden Status: Server Running - Vault {vault_status.upper()}")
-            else:
-                self.info("Bitwarden Status: Server Not Running")
-            # Refresh catalog to update status display
+            state = self._get_state()
+            self.info(f"Bitwarden Status: {self._format_status_desc(state)}")
             self.on_catalog()
             return
 
@@ -598,161 +705,281 @@ class bitwarden(kp.Plugin):
         except Exception:
             return []
 
-    def _is_server_running(self):
-        """Check if the Bitwarden API server is running."""
-        try:
-            opener = kpnet.build_urllib_opener()
-            with opener.open(self.API_URL + "/status", timeout=3) as conn:
-                return True
-        except Exception:
-            return False
+    def _format_status_desc(self, state, interactive=False):
+        if state == "unlocked":
+            return "Vault is UNLOCKED - Ready to use" if interactive else "Server Running - Vault UNLOCKED"
+        if state == "locked":
+            return "Vault is LOCKED - Select 'Bitwarden: Search' to unlock" if interactive else "Server Running - Vault LOCKED"
+        if state == "unauthenticated":
+            return "CLI NOT LOGGED IN - Run 'bw login' in terminal"
+        if self._last_server_error and "not logged in" in self._last_server_error.lower():
+            return "CLI NOT LOGGED IN - Run 'bw login' in terminal"
+        return "Server Not Running (auto-starts on search)" if interactive else "Server Not Running"
 
-    def _get_vault_status(self):
-        """Get vault status from /status API. Returns: 'locked', 'unlocked', or 'unknown'."""
+    def _get_state(self, timeout=2):
+        """Check server and vault status in a single API call.
+        Returns: 'unlocked', 'locked', 'unauthenticated', or 'stopped'.
+        """
         try:
             opener = kpnet.build_urllib_opener()
-            with opener.open(self.API_URL + "/status", timeout=3) as conn:
-                response = conn.read().decode('utf-8')
-                data = json.loads(response)
-                # Status is at data.template.status
-                status = data.get('data', {}).get('template', {}).get('status', '').lower()
-                if status in ('locked', 'unlocked'):
-                    return status
-        except Exception:
-            pass
-        return 'unknown'
-
-    def _is_vault_locked(self):
-        """Check if the vault is locked (server running but not accessible)."""
-        status = self._get_vault_status()
-        if status == 'locked':
-            return True
-        if status == 'unlocked':
-            return False
-        # Fallback to testing /list/object/items endpoint
-        try:
-            opener = kpnet.build_urllib_opener()
-            with opener.open(self.API_URL + "/list/object/items", timeout=3) as conn:
-                return False
+            with opener.open(self.API_URL + "/status", timeout=timeout) as conn:
+                response = conn.read().decode("utf-8", errors="replace")
+            data = json.loads(response)
+            template = (data.get("data") or {}).get("template") or {}
+            status = (template.get("status") or data.get("status") or "").lower()
+            if status in ("unlocked", "locked", "unauthenticated"):
+                self._known_state = status
+                return status
         except urllib.error.HTTPError as exc:
             if exc.code in (400, 401, 403):
-                return True
-            return False
+                self._known_state = "locked"
+                return "locked"
+            self._known_state = "stopped"
+            return "stopped"
         except Exception:
-            return True
+            self._known_state = "stopped"
+            return "stopped"
+
+        # Server responded on /status without a recognized template.status; probe /list/object/items
+        try:
+            opener = kpnet.build_urllib_opener()
+            with opener.open(self.API_URL + "/list/object/items", timeout=timeout) as conn:
+                conn.read()
+            self._known_state = "unlocked"
+            return "unlocked"
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401, 403):
+                self._known_state = "locked"
+                return "locked"
+        except Exception:
+            pass
+        self._known_state = "locked"
+        return "locked"
+
+    def _is_server_running(self):
+        return self._get_state() != "stopped"
+
+    def _get_vault_status(self):
+        state = self._get_state()
+        return "unknown" if state == "stopped" else state
+
+    def _is_vault_locked(self):
+        return self._get_state() != "unlocked"
+
+    def _resolve_bw_executable(self):
+        configured = (self.BW_EXECUTABLE_PATH or "bw").strip()
+        if os.path.isfile(configured):
+            return configured
+        found = shutil.which(configured)
+        if found:
+            return found
+        if configured.lower() in ("bw", "bw.exe"):
+            candidates = [
+                os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\bw.exe"),
+                os.path.expandvars(r"%PROGRAMDATA%\chocolatey\bin\bw.exe"),
+                os.path.expandvars(r"%USERPROFILE%\scoop\shims\bw.exe"),
+            ]
+            for candidate in candidates:
+                if os.path.isfile(candidate):
+                    return candidate
+        return configured
+
+    def _drain_stderr(self, proc):
+        try:
+            for raw_line in proc.stderr:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._last_server_error = line
+        except Exception:
+            pass
+
+    def _ensure_server_running(self, refresh_catalog=False):
+        """Ensure bw serve is running (starting it if needed) and return current state."""
+        state = self._get_state(timeout=1.5)
+        if state != "stopped":
+            return state
+        return self._start_server(refresh_catalog=refresh_catalog)
 
     def _stop_server(self):
         """Stop the Bitwarden API server."""
-        # First try to stop the process we started ourselves
-        if self._server_process and self._server_process.poll() is None:
-            self._server_process.terminate()
-            self._server_process = None
-            self.info("Bitwarden server stopped")
-            self.on_catalog()
-            return
-        # Fall back to killing any bw.exe process running serve
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "bw.exe"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            self.info("Bitwarden server stopped")
-        except Exception as exc:
-            self.err(f"Failed to stop Bitwarden server: {str(exc)}")
+        with self._server_lock:
+            self._cached_results = []
+            self._known_state = "stopped"
+            self._last_server_error = ""
+            if self._server_process and self._server_process.poll() is None:
+                self._server_process.terminate()
+                self._server_process = None
+                self.info("Bitwarden server stopped")
+            else:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/IM", "bw.exe"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL
+                    )
+                    self.info("Bitwarden server stopped")
+                except Exception as exc:
+                    self.err(f"Failed to stop Bitwarden server: {exc}")
         self.on_catalog()
 
-    def _start_server(self):
-        """Start the Bitwarden API server (bw serve) in the background."""
-        try:
-            # Use Popen to start the server in background without blocking
-            # The server will use the existing BW_SESSION if available
-            creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
-            self._server_process = subprocess.Popen(
-                [self.BW_EXECUTABLE_PATH, "serve"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags
-            )
-            # Wait a moment for server to start
-            time.sleep(2)
-            if self._is_server_running():
-                self.info("Bitwarden server started successfully")
-            else:
-                self.warn("Bitwarden server may not have started properly")
-            self.on_catalog()
-        except Exception as exc:
-            self.err(f"Failed to start Bitwarden server: {str(exc)}")
+    def _start_server(self, refresh_catalog=True):
+        """Start the Bitwarden API server (bw serve) in the background and return state."""
+        with self._server_lock:
+            state = self._get_state(timeout=1.0)
+            if state != "stopped":
+                return state
 
-    def _auto_unlock(self):
+            self._last_server_error = ""
+            bw_exe = self._resolve_bw_executable()
+            try:
+                creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+                proc = subprocess.Popen(
+                    [bw_exe, "serve"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=creationflags
+                )
+                self._server_process = proc
+                reader = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True)
+                reader.start()
+
+                # Poll every 0.2s (up to 6s) for server readiness or immediate CLI exit
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        reader.join(timeout=0.3)
+                        err_detail = self._last_server_error or f"bw serve exited with code {proc.returncode}"
+                        self.err(f"Bitwarden server failed to start: {err_detail}")
+                        self._known_state = "stopped"
+                        break
+                    state = self._get_state(timeout=1.0)
+                    if state != "stopped":
+                        self.info("Bitwarden server started successfully")
+                        break
+                    time.sleep(0.2)
+                else:
+                    state = self._get_state(timeout=1.0)
+                    if state == "stopped":
+                        self.warn(f"Bitwarden server did not respond in time ({self._last_server_error or 'timeout'})")
+            except Exception as exc:
+                self._last_server_error = str(exc)
+                self._known_state = "stopped"
+                state = "stopped"
+                self.err(f"Failed to start Bitwarden server: {exc}")
+
+        if state == "locked" and self.UNLOCK_METHOD in ("password_file", "password_env"):
+            if self._auto_unlock(refresh_catalog=False, sync_async=True):
+                state = "unlocked"
+
+        if refresh_catalog:
+            self.on_catalog()
+        elif state != "stopped":
+            threading.Thread(target=self.on_catalog, daemon=True).start()
+
+        return state
+
+    def _auto_unlock(self, refresh_catalog=True, sync_async=False):
         """Auto-unlock vault using configured method (password_file or password_env)."""
         password = None
 
         if self.UNLOCK_METHOD == "password_file" and self.UNLOCK_PASSWORD_FILE:
             try:
-                with open(self.UNLOCK_PASSWORD_FILE, 'r') as f:
+                with open(self.UNLOCK_PASSWORD_FILE, "r", encoding="utf-8") as f:
                     password = f.read().strip()
             except Exception as exc:
-                self.err(f"Failed to read password file: {str(exc)}")
-                return
+                self.err(f"Failed to read password file: {exc}")
+                return False
 
         elif self.UNLOCK_METHOD == "password_env":
             password = os.environ.get(self.UNLOCK_PASSWORD_ENV)
             if not password:
                 self.warn(f"Environment variable {self.UNLOCK_PASSWORD_ENV} not set")
-                return
+                return False
 
         if password:
-            self._unlock_vault(password)
+            ok, _ = self._unlock_vault(password, refresh_catalog=refresh_catalog, sync_async=sync_async)
+            return ok
+        return False
 
-    def _unlock_vault(self, password):
-        """Unlock the vault with the provided password."""
+    def _post_unlock_maintenance(self, refresh_catalog):
+        self._sync_vault()
+        if refresh_catalog:
+            self.on_catalog()
+
+    def _unlock_vault(self, password, refresh_catalog=True, sync_async=False):
+        """Unlock the vault with the provided password. Returns (success_bool, error_message)."""
         try:
-            # Use the API to unlock
-            data = {'password': password}
-            data = json.dumps(data).encode('utf-8')
-            req = urllib.request.Request(self.API_URL + "/unlock", data)
-            req.add_header('Content-Type', 'application/json')
+            payload = json.dumps({"password": password}).encode("utf-8")
+            req = urllib.request.Request(
+                self.API_URL + "/unlock",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+            )
 
-            with urllib.request.urlopen(req, timeout=30) as response:
-                response_body = response.read().decode('utf-8')
-                self.info(f"Unlock response: {response_body}")
-                result = json.loads(response_body)
-                # Bitwarden API returns success or status field
-                success = result.get("success", False)
-                if success:
-                    # Verify vault is actually unlocked by checking status
-                    time.sleep(0.5)  # Brief wait for server to update
-                    status = self._get_vault_status()
-                    self.info(f"Vault status after unlock: {status}")
-                    if status == 'unlocked':
-                        self.info("Vault unlocked successfully")
-                        # Sync with server after unlock
-                        self._sync_vault()
-                        # Force catalog refresh to update status display
-                        self.on_catalog()
-                    else:
-                        self.warn(f"Unlock reported success but vault is still {status}")
+            opener = kpnet.build_urllib_opener()
+            with opener.open(req, timeout=30) as response:
+                response_body = response.read().decode("utf-8", errors="replace")
+            result = json.loads(response_body)
+            if not result.get("success", False):
+                msg = result.get("message") or "Failed to unlock vault"
+                self.warn(f"Failed to unlock vault: {msg}")
+                return False, msg
+
+            # Verify status (usually immediate; retry briefly if needed)
+            status = self._get_state(timeout=2)
+            if status != "unlocked":
+                time.sleep(0.25)
+                status = self._get_state(timeout=2)
+
+            if status == "unlocked":
+                self.info("Vault unlocked successfully")
+                if sync_async:
+                    threading.Thread(
+                        target=self._post_unlock_maintenance,
+                        args=(True,),
+                        daemon=True
+                    ).start()
                 else:
-                    self.warn(f"Failed to unlock vault: {result}")
+                    self._sync_vault()
+                    if refresh_catalog:
+                        self.on_catalog()
+                return True, ""
+
+            msg = f"Vault remained {status} after unlock"
+            self.warn(msg)
+            return False, msg
         except urllib.error.HTTPError as exc:
-            error_body = exc.read().decode('utf-8')
-            self.err(f"Unlock failed: {error_body}")
+            msg = "Incorrect master password"
+            try:
+                error_body = exc.read().decode("utf-8", errors="replace")
+                err_json = json.loads(error_body)
+                if err_json.get("message"):
+                    msg = err_json["message"]
+            except Exception:
+                pass
+            self.err(f"Unlock failed: {msg}")
+            return False, msg
         except Exception as exc:
-            self.err(f"Failed to unlock vault: {str(exc)}")
+            msg = str(exc)
+            self.err(f"Failed to unlock vault: {msg}")
+            return False, msg
 
     def _sync_vault(self):
         """Sync vault with server."""
         try:
             opener = kpnet.build_urllib_opener()
-            with opener.open(self.API_URL + "/sync", data=b'', timeout=30) as conn:
+            with opener.open(self.API_URL + "/sync", data=b"", timeout=30) as conn:
                 conn.read()
-        except:
+        except Exception:
             pass  # Ignore sync errors
 
     def _generate_password(self, preset):
         """Call /generate API with preset params. Returns generated string or None on error."""
         try:
+            state = self._ensure_server_running(refresh_catalog=False)
+            if state == "stopped":
+                return None
+
             params = {}
             if preset["type"] == "passphrase":
                 params["passphrase"] = "true"
