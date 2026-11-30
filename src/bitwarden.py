@@ -77,6 +77,7 @@ class bitwarden(kp.Plugin):
     """
     def __init__(self):
         super().__init__()
+        self._settings = None
         self._cached_results = []
         self._server_lock = threading.Lock()
         self._known_state = "unknown"
@@ -119,6 +120,7 @@ class bitwarden(kp.Plugin):
 
     def _read_config(self):
         settings = self.load_settings()
+        self._settings = settings
         self.CREDENTIAL_RETRIVAL = settings.get_stripped(
             "credential_retrival",
             section="bitwarden",
@@ -154,7 +156,8 @@ class bitwarden(kp.Plugin):
     def _load_generator_presets(self, settings=None):
         """Parse [generator.*] sections from settings. Reloads presets if settings changed."""
         if settings is None:
-            settings = self.load_settings()
+            settings = self._settings if self._settings is not None else self.load_settings()
+            self._settings = settings
         self._generator_presets = []
         found_sections = []
         for section in settings.sections():
